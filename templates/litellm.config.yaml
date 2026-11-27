@@ -1,0 +1,31 @@
+# LiteLLM rotator: all three models share the name "rotator".
+# On a 429 / capacity error LiteLLM retries on another model and
+# cools the failing one down for a short while.
+model_list:
+  - model_name: rotator
+    litellm_params:
+      model: openai/zai-org/GLM-5.3-Flash
+      api_base: https://inference.dahl.global/v1
+      api_key: os.environ/DAHL_KEY
+  - model_name: rotator
+    litellm_params:
+      model: openai/deepseek-ai/DeepSeek-V4-Flash-0731
+      api_base: https://inference.dahl.global/v1
+      api_key: os.environ/DAHL_KEY
+  - model_name: rotator
+    litellm_params:
+      model: openai/MiniMaxAI/MiniMax-M2.7
+      api_base: https://inference.dahl.global/v1
+      api_key: os.environ/DAHL_KEY
+
+litellm_settings:
+  drop_params: true
+
+router_settings:
+  num_retries: 4
+  retry_after: 3
+  allowed_fails: 1
+  cooldown_time: 30
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

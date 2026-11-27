@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# rea-stack: manage the local LiteLLM rotator and launch opencode.
+set -uo pipefail
+
+STACK_DIR="${REA_STACK_DIR:-$HOME/.config/rea-glm-stack}"
+ENV_FILE="$STACK_DIR/.env"
+CONFIG="$STACK_DIR/litellm.config.yaml"
+VENV="$STACK_DIR/venv"
+LOG="$STACK_DIR/litellm.log"
+PORT=4000
+SESSION="rea-litellm"
+SELF="$(readlink -f "$0")"
+
+load_env() { set -a; . "$ENV_FILE"; set +a; }
+healthy()  { curl -fs --max-time 3 "http://127.0.0.1:$PORT/health/liveliness" >/dev/null 2>&1; }
+
+need_env() { [ -f "$ENV_FILE" ] || { echo "Missing $ENV_FILE. Run install.sh first." >&2; exit 1; }; }
+
+cmd_serve() {  # internal: runs in the foreground
+  need_env; load_env
+  exec "$VENV/bin/litellm" --config "$CONFIG" --host 127.0.0.1 --port "$PORT"
+}
+
+cmd_start() {
+  need_env
+  if healthy; then echo "Proxy already running on :$PORT"; return 0; fi
+  if command -v tmux >/dev/null 2>&1; then
+    tmux kill-session -t "$SESSION" 2>/dev/null || true
+    tmux new-session -d -s "$SESSION" "$SELF _serve 2>&1 | tee '$LOG'"
+  else
+    nohup "$SELF" _serve >"$LOG" 2>&1 &
+  fi
+  printf 'Waiting for proxy'
+  for _ in $(seq 1 60); do
+    healthy && { echo; echo "Proxy is up on http://127.0.0.1:$PORT"; return 0; }
+    printf '.'; sleep 1
+  done
+  echo; echo "Proxy failed to start. See $LOG" >&2; return 1
+}
+
+cmd_stop() {
+  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  pkill -f "litellm --config $CONFIG" 2>/dev/null || true
+  echo "Stopped."
+}
+
+cmd_status() { healthy && echo "running on :$PORT (tmux session: $SESSION)" || { echo "not running"; return 1; }; }
+
+cmd_doctor() {
+  need_env; load_env
+  ok()  { printf '  [ok]   %s\n' "$*"; }
+  bad() { printf '  [FAIL] %s\n' "$*"; }
+  echo "Tools:"
+  for t in node npm opencode rea jadx apktool ghidra rizin r2 objdump adb frida tmux; do
+    command -v "$t" >/dev/null 2>&1 && ok "$t" || bad "$t not found"
+  done
+  echo "Dahl endpoint:"
+  c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -H "Authorization: Bearer $DAHL_KEY" https://inference.dahl.global/v1/models)
+  [ "$c" = 200 ] && ok "models list (HTTP 200)" || bad "HTTP $c (bad key or network)"
+  echo "Local rotator:"
+  healthy && ok "proxy healthy" || { bad "proxy not running (rea-stack start)"; return 1; }
+  r=$(curl -s --max-time 90 "http://127.0.0.1:$PORT/v1/chat/completions" \
+      -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' \
+      -d '{"model":"rotator","messages":[{"role":"user","content":"say hi"}],"max_tokens":200}')
+  echo "$r" | jq -e '.choices[0]' >/dev/null 2>&1 && ok "chat completion works" || bad "chat failed: $(echo "$r" | head -c 200)"
+  r=$(curl -s --max-time 90 "http://127.0.0.1:$PORT/v1/chat/completions" \
+      -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' \
+      -d '{"model":"rotator","max_tokens":400,"messages":[{"role":"user","content":"What is the weather in Nyeri? Use the tool."}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto"}')
+  echo "$r" | jq -e '.choices[0].message.tool_calls[0]' >/dev/null 2>&1 \
+    && ok "tool calling works (REA needs this)" \
+    || bad "no tool call returned (that model may not support tools well)"
+  echo "opencode:"
+  opencode models 2>/dev/null | grep -q 'local/rotator' && ok "local/rotator registered" || bad "local/rotator not listed"
+}
+
+cmd_run() {
+  cmd_start || exit 1
+  cd "${1:-$HOME/target-binaries}" 2>/dev/null || true
+  exec opencode -m local/rotator
+}
+
+case "${1:-}" in
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  doctor) cmd_doctor ;;
+  run) shift; cmd_run "${1:-}" ;;
+  _serve) cmd_serve ;;
+  *) echo "usage: rea-stack {start|stop|status|doctor|run [dir]}"; exit 1 ;;
+esac
